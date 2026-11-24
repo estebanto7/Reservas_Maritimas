@@ -871,3 +871,319 @@ def graficar_perfiles_conglomerados(
     fig.update_traces(marker=dict(size=12))
     fig.update_layout(template="reservas", height=520)
     return fig
+
+
+# Reservas
+def calcular_rrc_metodos(
+    polizas_2025: pd.DataFrame,
+    prima_columna: str = "prima_emitida",
+    inicio_columna: str = "inicio_vigencia",
+    fin_columna: str = "fin_vigencia",
+    fecha_valoracion: str = "2025-12-31",
+) -> tuple[pd.DataFrame, float, pd.DataFrame]:
+    """Calcula RRC exacta y por veinticuatroavos para pólizas 2025."""
+    faltantes = [prima_columna, inicio_columna, fin_columna]
+    faltantes = [col for col in faltantes if col not in polizas_2025]
+    if faltantes:
+        raise KeyError(f"Columnas no encontradas: {faltantes}")
+
+    df = polizas_2025.copy()
+    df[inicio_columna] = pd.to_datetime(df[inicio_columna], errors="coerce")
+    df[fin_columna] = pd.to_datetime(df[fin_columna], errors="coerce")
+    df["prima"] = pd.to_numeric(df[prima_columna], errors="coerce").fillna(0)
+    cierre = pd.Timestamp(fecha_valoracion)
+
+    vigentes = df[(df[inicio_columna] <= cierre) & (df[fin_columna] > cierre)].copy()
+    duracion = (vigentes[fin_columna] - vigentes[inicio_columna]).dt.days.clip(lower=1)
+    remanente = (vigentes[fin_columna] - cierre).dt.days.clip(lower=0)
+    vigentes["factor_exacto"] = remanente / duracion
+    rrc_exacta = float((vigentes["prima"] * vigentes["factor_exacto"]).sum())
+    ptnd_exacta = float(vigentes["prima"].sum())
+
+    emitidas = df.copy()
+    emitidas = emitidas[emitidas[inicio_columna].dt.year == cierre.year]
+    emitidas["mes"] = emitidas[inicio_columna].dt.month
+    emitidas = emitidas.groupby("mes", as_index=True)["prima"].sum()
+    # Poliza emitida a mitad de mes. Al cierre, la vigencia remanente
+    # aumenta para enero y disminuye para diciembre.
+    veinticuatroavos = emitidas.mul((25 - 2 * emitidas.index) / 24).sum()
+
+    mensual = emitidas.rename("Prima emitida").to_frame()
+    mensual["Factor 24avos"] = (25 - 2 * mensual.index) / 24
+    mensual["RRC 24avos"] = mensual["Prima emitida"] * mensual["Factor 24avos"]
+
+    base = float(pd.to_numeric(df["prima"], errors="coerce").sum())
+    comparativo = pd.DataFrame({
+        "Método": ["Exacto", "Veinticuatroavos"],
+        "RRC": [rrc_exacta, float(veinticuatroavos)],
+    })
+    comparativo["% Prima emitida"] = comparativo["RRC"] / base * 100 if base else np.nan
+    comparativo["Diferencia vs. Exacto"] = comparativo["RRC"] - rrc_exacta
+    comparativo["Diferencia vs. Exacto (%)"] = (
+        comparativo["RRC"] / rrc_exacta - 1
+    ).mul(100) if rrc_exacta else np.nan
+    return comparativo, ptnd_exacta, mensual
+
+
+def construir_triangulo_reservas(
+    emision: pd.DataFrame,
+    siniestros: pd.DataFrame,
+    anios: list[int],
+) -> tuple[pd.DataFrame, pd.DataFrame, pd.Series]:
+    """Construye triángulos incrementales y primas por año de origen."""
+    columnas_pago = [f"{j}_monto pagado_ajustada" for j in range(4)]
+    faltantes = [col for col in ["año", "prima_emitida_ajustada"] if col not in emision]
+    faltantes += [col for col in ["año", *columnas_pago] if col not in siniestros]
+    if faltantes:
+        raise KeyError(f"Columnas no encontradas: {faltantes}")
+
+    sin = agregar_siniestro_total(siniestros)
+    sin["año"] = pd.to_numeric(sin["año"], errors="coerce")
+    sin = sin[sin["año"].isin(anios)]
+    incremental = pd.DataFrame(index=anios, columns=range(4), dtype=float).fillna(0)
+    for j in range(4):
+        pagos = sin[sin["año"].isin(anios)]
+        valores = pagos.groupby("año")[f"{j}_monto pagado_ajustada"].sum()
+        incremental[j] = valores.reindex(anios).fillna(0)
+
+    peo = (
+        emision[emision["año"].isin(anios)]
+        .groupby("año")["prima_emitida_ajustada"]
+        .sum()
+        .reindex(anios)
+        .fillna(0)
+    )
+    mascara = np.fromfunction(
+        lambda i, j: j > np.minimum(3, len(anios) - i - 1),
+        incremental.shape,
+        dtype=int,
+    )
+    triangulo = incremental.mask(mascara)
+    return incremental, triangulo, peo
+
+
+def calcular_chain_ladder(
+    triangular_incremental: pd.DataFrame,
+    triangulo_observado: pd.DataFrame,
+) -> tuple[pd.Series, pd.Series, pd.DataFrame, pd.DataFrame]:
+    """Aplica factores ponderados por volumen y completa el triángulo."""
+    n = len(triangulo_observado.columns)
+    n_filas = len(triangulo_observado)
+    acumulado = triangulo_observado.cumsum(axis=1)
+    df = acumulado.copy()
+    factores = {}
+
+    for j in range(n - 1):
+        filas = range(n_filas - j - 1)
+        suma_a = acumulado.iloc[list(filas), j + 1].sum(min_count=1)
+        suma_b = acumulado.iloc[list(filas), j].sum(min_count=1)
+        factores[j] = float(suma_a / suma_b) if pd.notna(suma_b) and suma_b != 0 else np.nan
+
+    for i in range(n_filas):
+        ultimo_observado = min(n - 1, n_filas - i - 1)
+        for j in range(ultimo_observado + 1, n):
+            df.iloc[i, j] = df.iloc[i, j - 1] * factores[j - 1]
+
+    ultima_observada = acumulado.apply(
+        lambda fila: fila.dropna().iloc[-1] if fila.dropna().size else 0,
+        axis=1,
+    )
+    reserva = df.iloc[:, -1] - ultima_observada
+    fact_df = pd.Series(factores, name="DF").rename_axis("Transición")
+    return reserva, fact_df, acumulado, df
+
+
+def calcular_metodo_razon(
+    triangulo_observado: pd.DataFrame,
+    factor_cola: float = 1.05,
+) -> tuple[pd.Series, pd.Series, pd.Series]:
+    """Calcula reservas por promedio aritmético de razones y factor cola."""
+    n = len(triangulo_observado.columns)
+    acumulado = triangulo_observado.cumsum(axis=1)
+    razones_promedio = pd.Series(index=range(n - 1), dtype=float)
+    for j in range(n - 1):
+        pares = acumulado.iloc[:, j].notna() & acumulado.iloc[:, j + 1].notna()
+        pares = pares & (acumulado.iloc[:, j] != 0)
+        razones = (
+            acumulado.loc[pares, j + 1] / acumulado.loc[pares, j]
+        ).replace([np.inf, -np.inf], np.nan).dropna()
+        razones_promedio.iloc[j] = razones.mean() if not razones.empty else np.nan
+
+    acumulados = pd.Series(index=range(n), dtype=float)
+    acumulados.iloc[n - 1] = factor_cola
+    for j in range(n - 2, -1, -1):
+        acumulados.iloc[j] = acumulados.iloc[j + 1] * razones_promedio.iloc[j]
+
+    ultima_observada = acumulado.apply(
+        lambda fila: fila.dropna().iloc[-1] if fila.dropna().size else 0,
+        axis=1,
+    )
+    edad = acumulado.apply(lambda fila: fila.dropna().index[-1], axis=1)
+    pagos_finales = pd.Series(
+        ultima_observada.to_numpy() * acumulados.loc[edad].to_numpy(),
+        index=acumulado.index,
+    )
+    reserva = pagos_finales - ultima_observada
+    return reserva, razones_promedio.rename("Razón promedio"), acumulados.rename("Factor acumulado")
+
+
+def calcular_estatutos_reservas(
+    incremental: pd.DataFrame,
+    triangulo_observado: pd.DataFrame,
+    peo: pd.Series,
+    reservas_cl: pd.Series,
+    n_simulaciones: int = 10000,
+    semilla: int = 2025,
+) -> tuple[float, float, float, float]:
+    """Estima FS BEL con muestreo vectorizado por iteración."""
+    rng = np.random.default_rng(semilla)
+    n = len(peo)
+    n_desarrollos = incremental.shape[1]
+    indices = incremental.div(peo.to_numpy()[:, None], axis=0).replace([np.inf, -np.inf], np.nan)
+
+    reclamacion_rrc = np.zeros((n_simulaciones, n), dtype=float)
+    reclamacion_sonr = np.zeros((n_simulaciones, n), dtype=float)
+
+    for i in range(n):
+        ultimo = min(n_desarrollos - 1, n - i - 1)
+        conocido = float(
+            triangulo_observado.iloc[i, : ultimo + 1].sum(min_count=1) or 0
+        )
+        reclamacion_rrc[:, i] = conocido
+
+        for j in range(n_desarrollos):
+            if j <= ultimo:
+                continue
+            historicos = indices.iloc[: i + 1, j].dropna().to_numpy()
+            if historicos.size:
+                muestras = rng.choice(historicos, size=n_simulaciones)
+            else:
+                muestras = np.zeros(n_simulaciones)
+            reclamacion_rrc[:, i] += muestras * peo.iloc[i]
+            if j > 0:
+                reclamacion_sonr[:, i] += muestras * peo.iloc[i]
+
+    fs_rrc_iteracion = reclamacion_rrc / peo.to_numpy()[None, :]
+    fs_sonr_iteracion = reclamacion_sonr / peo.to_numpy()[None, :]
+    fs_bel_rrc = float(np.nanmean(fs_rrc_iteracion))
+    fs_bel_sonr = float(np.nanmean(fs_sonr_iteracion))
+
+    # Factor de devengamiento derivado de la distancia entre observado y CL.
+    acumulado_observado = triangulo_observado.cumsum(axis=1)
+    ultimo_cl = pd.to_numeric(reservas_cl, errors="coerce").fillna(0) + acumulado_observado.apply(
+        lambda fila: fila.dropna().iloc[-1] if fila.dropna().size else 0,
+        axis=1,
+    )
+    observado = acumulado_observado.apply(
+        lambda fila: fila.dropna().iloc[-1] if fila.dropna().size else 0,
+        axis=1,
+    )
+    fd = (1 - observado.div(ultimo_cl.replace(0, np.nan)).fillna(0)).clip(0, 1)
+    fd_promedio = float(fd.tail(5).mean())
+    return fs_bel_rrc, fs_bel_sonr, fd_promedio, float(
+        np.std(np.nanmean(fs_sonr_iteracion, axis=1), ddof=1) /
+        np.sqrt(n_simulaciones)
+        if n_simulaciones
+        else 0
+    )
+
+
+def preparar_asignacion_conglomerados(
+    asignacion: pd.Series,
+) -> pd.Series:
+    """Normaliza tipos y devuelve una asignación lista para unir con las bases."""
+    return pd.Series(
+        asignacion.to_numpy(),
+        index=asignacion.index.astype("string").str.strip().str.lower(),
+        name="conglomerado",
+    )
+
+
+def calcular_rrc_por_conglomerado(
+    polizas_2025: pd.DataFrame,
+    asignacion: pd.Series,
+) -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame]:
+    """Desglosa RRC exacta y 24avos por conglomerado."""
+    asignacion = preparar_asignacion_conglomerados(asignacion)
+    df = polizas_2025.copy()
+    df["tipo_clave"] = df["tipo_embarcacion"].astype("string").str.strip().str.lower()
+    df["conglomerado"] = df["tipo_clave"].map(asignacion).fillna("Sin clasificar")
+
+    resumen = []
+    mensual_total = []
+    for grupo, bloque in df.groupby("conglomerado", sort=True):
+        comparativo, ptnd, mensual = calcular_rrc_metodos(bloque)
+        exacto = comparativo.loc[comparativo["Método"] == "Exacto", "RRC"].iloc[0]
+        veinticuatro = comparativo.loc[
+            comparativo["Método"] == "Veinticuatroavos", "RRC"
+        ].iloc[0]
+        prima = bloque["prima_emitida"].sum()
+        resumen.append({
+            "Conglomerado": grupo,
+            "Prima emitida 2025": prima,
+            "PTND exacta": ptnd,
+            "RRC exacta": exacto,
+            "RRC 24avos": veinticuatro,
+        })
+
+        mensual = mensual.copy()
+        mensual["Conglomerado"] = grupo
+        mensual_total.append(mensual)
+
+    tabla = pd.DataFrame(resumen).set_index("Conglomerado")
+    mensual_tabla = pd.concat(mensual_total).reset_index().rename(columns={"mes": "Mes"})
+    return tabla, mensual_tabla, df
+
+
+def calcular_sonr_por_conglomerado(
+    emision: pd.DataFrame,
+    siniestros: pd.DataFrame,
+    asignacion: pd.Series,
+    anios: list[int],
+) -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame]:
+    """Calcula Chain-Ladder y método de la razón por conglomerado."""
+    asignacion = preparar_asignacion_conglomerados(asignacion)
+    emision = emision.copy()
+    siniestros = siniestros.copy()
+    emision["tipo_clave"] = emision["tipo_embarcacion"].astype("string").str.strip().str.lower()
+    siniestros["tipo_clave"] = siniestros["tipo_embarcacion"].astype("string").str.strip().str.lower()
+    emision["conglomerado"] = emision["tipo_clave"].map(asignacion).fillna("Sin clasificar")
+    siniestros["conglomerado"] = siniestros["tipo_clave"].map(asignacion).fillna("Sin clasificar")
+
+    comparativo = pd.DataFrame(index=anios)
+    factores_cl = pd.DataFrame()
+    factores_razon = pd.DataFrame()
+
+    for grupo in sorted(asignacion.unique().tolist() + ["Sin clasificar"]):
+        em_grupo = emision[emision["conglomerado"] == grupo].drop(
+            columns=["tipo_clave", "conglomerado"], errors="ignore"
+        )
+        sin_grupo = siniestros[siniestros["conglomerado"] == grupo].drop(
+            columns=["tipo_clave", "conglomerado"], errors="ignore"
+        )
+        if em_grupo.empty or sin_grupo.empty:
+            comparativo[f"Chain-Ladder {grupo}"] = 0.0
+            comparativo[f"Método de la razón {grupo}"] = 0.0
+            continue
+
+        incremental, triangulo, peo = construir_triangulo_reservas(
+            em_grupo, sin_grupo, anios
+        )
+        reserva_cl, df_cl, _, _ = calcular_chain_ladder(incremental, triangulo)
+        reserva_razon, razones, acumulados = calcular_metodo_razon(
+            triangulo, factor_cola=1.05
+        )
+        comparativo[f"Chain-Ladder {grupo}"] = reserva_cl.reindex(anios).fillna(0)
+        comparativo[f"Método de la razón {grupo}"] = reserva_razon.reindex(anios).fillna(0)
+
+        df_grupo = df_cl.to_frame().rename(columns={"DF": "Factor"})
+        df_grupo["Conglomerado"] = grupo
+        df_grupo["Método"] = "Chain-Ladder"
+        factores_cl = pd.concat([factores_cl, df_grupo])
+
+        df_razon = pd.concat([razones, acumulados], axis=1)
+        df_razon["Conglomerado"] = grupo
+        factores_razon = pd.concat([factores_razon, df_razon])
+
+    comparativo.loc["Total"] = comparativo.sum(axis=0)
+    return comparativo, factores_cl, factores_razon
